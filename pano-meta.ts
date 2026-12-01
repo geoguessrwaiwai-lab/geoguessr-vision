@@ -5,6 +5,7 @@
 
 import { Enum, toProtobufUrl, fetchGoogleJson } from './pb-url.ts';
 import { isMainModule } from './shared/is-main-module.ts';
+import { IMAGE_TYPE } from './shared/types.ts';
 import type { PanoCapture, PanoMeta } from './shared/types.ts';
 
 export const RESOLUTION_HEIGHT = Object.freeze({
@@ -33,16 +34,6 @@ export function classifyResolutionHeight(resolutionHeight: number | null | undef
     return RESOLUTION_CLASS.GEN2_GEN3_SHITCAM;
   }
   return RESOLUTION_CLASS.UNKNOWN;
-}
-
-/**
- * Street View左下の著作権表記は、公式Google撮影なら「© 2024 Google」、
- * サードパーティ(トレッカー・行政機関等)撮影なら「© <年> <会社/機関名>」になる。
- * 年プレフィックスを取り除いた残りが厳密に"Google"と一致する場合だけ公式とみなす。
- */
-function isGoogleOfficialCopyright(raw: string | null | undefined): boolean {
-  if (!raw) return false;
-  return raw.replace(/^©\s*\d{4}\s*/, '').trim() === 'Google';
 }
 
 interface ShitcamCutoff {
@@ -112,12 +103,17 @@ export function isKnownShitcam({ date, countryCode, lat }: IsKnownShitcamInput):
   return yearMonth >= cutoff.year * 12 + cutoff.month;
 }
 
-function buildMetaRequestUrl(panoId: string): string {
+/**
+ * `idType`はpanoIdの種別(`IMAGE_TYPE`)で、リクエスト側で宣言する必要がある。
+ * 実際の種別と食い違うと、サードパーティのpanoIdを公式として要求した場合は400、
+ * その逆や一部のサードパーティIDでは`imageType`を含まない中身の薄い200が返る。
+ */
+function buildMetaRequestUrl(panoId: string, idType: number): string {
   const toggles = [1, 2, 3, 4, 5, 6, 8, 12].map((n) => new Enum(n));
   const message = {
     1: { 1: 'maps_sv.tactile', 11: { 2: { 1: true } } },
     2: { 1: 'en', 2: 'US' },
-    3: { 1: { 1: new Enum(2), 2: panoId } },
+    3: { 1: { 1: new Enum(idType), 2: panoId } },
     4: {
       1: toggles,
       2: { 1: new Enum(1) },
@@ -142,6 +138,29 @@ function buildMetaRequestUrl(panoId: string): string {
   };
   const [, pb] = toProtobufUrl(message);
   return `https://www.google.com/maps/photometa/v1?authuser=0&hl=en&gl=US&pb=${pb}`;
+}
+
+/**
+ * GoogleがそのpanoIdのパノラマを持っていない場合のエラー。
+ * 撮影が新しいものへ差し替えられた・削除された地点で起きる。ID種別の宣言ミスとは違い、
+ * もう一方の種別で引き直しても結果は変わらないため、呼び出し側で再試行しない目印として使う。
+ */
+export class PanoNotFoundError extends Error {
+  constructor(readonly panoId: string | undefined) {
+    super(`photometa: ${panoId ?? '(ID不明)'} のパノラマは存在しません(削除または差し替え)`);
+    this.name = 'PanoNotFoundError';
+  }
+}
+
+/**
+ * このパノラマ自身の画像の種類を、近傍パノラマ一覧(`msg[5][0][3][0]`)の中から自分のIDで引いて取り出す。
+ * 公式のカバレッジでは自分が先頭に来るが、位置に依存せずIDの一致で探す。
+ */
+function parseSelfImageType(msg: any): number | null {
+  const id = msg[1]?.[1];
+  const nearby = msg[5]?.[0]?.[3]?.[0] ?? [];
+  const self = nearby.find((entry: any) => entry?.[0]?.[1] === id);
+  return self?.[0]?.[0] ?? null;
 }
 
 /**
@@ -174,9 +193,13 @@ function parseOtherCaptures(msg: any): PanoCapture[] {
  * 各インデックスが何を表すかは、下のプロパティ名(id, resolutionHeight, ...)と対応するコメントを参照。
  */
 function parsePanoMessage(msg: any): PanoMeta {
+  // 存在しないpanoId(撮影が差し替えられた・削除された)でもHTTP 200が返り、中身だけが全てnullになる。
+  // 位置アクセスで「nullの'0'が読めない」と落ちると原因が分からないため、ここで明示的に弾く。
+  if (msg?.[5] == null) throw new PanoNotFoundError(msg?.[1]?.[1]);
   const orientation = msg[5][0][1][2]; // [headingDeg, pitchFromZenithDeg, rollDeg]
   const captureKind = msg[6]?.[5]?.[2];
   const resolutionHeight = msg[2]?.[2]?.[0] ?? null;
+  const imageType = parseSelfImageType(msg);
   return {
     id: msg[1][1],
     resolutionHeight,
@@ -189,7 +212,8 @@ function parsePanoMessage(msg: any): PanoMeta {
     date: msg[6]?.[7]?.slice(0, 2)?.join('-') ?? null, // [year, month] があれば
     // ISO 3166-1 alpha-2の国コード(例: "IN", "US")。
     countryCode: msg[5]?.[0]?.[1]?.[4] ?? null,
-    isGoogleOfficial: isGoogleOfficialCopyright(msg[4]?.[0]?.[0]?.[0]?.[0]),
+    isGoogleOfficial: imageType === IMAGE_TYPE.OFFICIAL,
+    imageType,
     /**
      * Googleのメタデータは、Gen3トレッカー撮影を"scout"としてマークしている。
      * データセット構築時にタイル取得前に除外できるよう、独立したフィールドとして残している。
@@ -199,10 +223,45 @@ function parsePanoMessage(msg: any): PanoMeta {
   };
 }
 
-// Street ViewのpanoIdに対して、車両が実際に向いていた方角(マップ制作者が選んだ表示角度ではない)を含むメタデータを返す。
-export async function getPanoMeta(panoId: string): Promise<PanoMeta> {
-  const data = await fetchGoogleJson(buildMetaRequestUrl(panoId));
-  return parsePanoMessage((data as any)[1][0]);
+/**
+ * Street ViewのpanoIdに対して、車両が実際に向いていた方角(マップ制作者が選んだ表示角度ではない)を含むメタデータを返す。
+ *
+ * photometaはpanoIdの種別(`IMAGE_TYPE`)をリクエストで宣言する必要があり、実際の種別と食い違うと
+ * サードパーティIDを公式として要求した場合は400、一部のIDでは`imageType`を欠いた中身の薄い200が返る。
+ * そのため、最初の種別で確定できなかった場合だけもう一方の種別で引き直し、`imageType`を確定させる
+ * (公式カバレッジは1回で確定するので、追加のリクエストが出るのは非公式の地点だけ)。
+ * どちらでも確定できなかった場合は、最初の種別で得たメタデータを`imageType: null`のまま返す。
+ * パノラマ自体が存在しないpanoIdでは`PanoNotFoundError`を投げる。
+ */
+export async function getPanoMeta(
+  panoId: string,
+  idType: number = IMAGE_TYPE.OFFICIAL,
+): Promise<PanoMeta> {
+  const fetchAs = async (type: number): Promise<PanoMeta> => {
+    const data = await fetchGoogleJson(buildMetaRequestUrl(panoId, type));
+    return parsePanoMessage((data as any)[1][0]);
+  };
+  const fallbackType =
+    idType === IMAGE_TYPE.OFFICIAL ? IMAGE_TYPE.THIRD_PARTY : IMAGE_TYPE.OFFICIAL;
+
+  let meta: PanoMeta | null = null;
+  try {
+    meta = await fetchAs(idType);
+    if (meta.imageType !== null) return meta;
+  } catch (error) {
+    // パノラマ自体が無いなら種別を変えても結果は同じなので、引き直さない。
+    if (error instanceof PanoNotFoundError) throw error;
+    // 宣言した種別が違っていただけなら、もう一方の種別で取得できる。
+    if (!(error instanceof Error)) throw error;
+  }
+  try {
+    const fallback = await fetchAs(fallbackType);
+    if (fallback.imageType !== null) return fallback;
+  } catch (error) {
+    if (meta === null) throw error;
+  }
+  if (meta === null) throw new Error(`photometa: ${panoId} のメタデータを取得できませんでした`);
+  return meta;
 }
 
 if (isMainModule(import.meta.url)) {

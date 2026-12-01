@@ -39,11 +39,18 @@ export interface CustomCoordinatesFile {
  * (サードパーティのカバレッジでも著作権表記が`© <年> Google`になることがあるため)。
  */
 export const IMAGE_TYPE = Object.freeze({
-  /** Googleの公式カバレッジ。パノラマIDは22文字。 */
+  /** Googleの公式カバレッジ。 */
   OFFICIAL: 2,
-  /** サードパーティ(ユーザー投稿)のカバレッジ。パノラマIDは`CIABIh...`のような長い形式。 */
+  /** サードパーティ(ユーザー投稿)のカバレッジ。 */
   THIRD_PARTY: 10,
 });
+
+/**
+ * パノラマIDの文字数や接頭辞で公式/サードパーティを見分けてはいけない。
+ * サードパーティには`CIABIhDQzbma2OtMaghfb1_59B2c`(28文字)のような長い形式もあるが、
+ * `CIHM0ogKEICAgIDf7vvXGA`のように公式と同じ22文字のものも存在する(2026-12-01に実測)。
+ * 判定は必ず`IMAGE_TYPE`で行う。
+ */
 
 /** 同じ地点にある、別の時期の撮影(Googleマップでいう「タイムマシン」)1件分。 */
 export interface PanoCapture {
@@ -77,7 +84,19 @@ export interface PanoMeta {
   date: string | null;
   /** ISO 3166-1 alpha-2の国コード(例: "US")。取得できない場合はnull。 */
   countryCode: string | null;
-  /** 公式のGoogle撮影のカバレッジであるかどうか。取得できない場合はfalse。 */
+  /**
+   * このパノラマ自身の画像の種類(`IMAGE_TYPE`のいずれか)。`getPanoMeta()`が必要に応じて
+   * ID種別を変えて引き直し、確定させる。どちらの種別でも確定できなかった場合だけnullになる。
+   * nullは「公式ではない」ではなく「判定できなかった」を意味するため、地点の削除のように
+   * 取り返しのつかない判断は`imageType === IMAGE_TYPE.THIRD_PARTY`の確定だけを根拠にする。
+   */
+  imageType: number | null;
+  /**
+   * 公式のGoogle撮影のカバレッジであるかどうか(`imageType === IMAGE_TYPE.OFFICIAL`)。
+   * 以前は著作権表記から判定していたが、サードパーティでも`© <年> Google`と出ることがあり、
+   * さらに値がリクエスト時のID種別に左右されるため信頼できなかった。現在は`imageType`が根拠。
+   * 判定できなかった場合はfalseになるので、「非公式である」ことの根拠には`imageType`を見る。
+   */
   isGoogleOfficial: boolean;
   /** Gen3のトレッカー撮影かどうか。 */
   isScout: boolean;
