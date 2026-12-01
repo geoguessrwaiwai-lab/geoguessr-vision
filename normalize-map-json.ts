@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { getPanoMeta } from './pano-meta.ts';
+import { getPanoMeta, PanoNotFoundError } from './pano-meta.ts';
 import { mapConcurrent } from './concurrency.ts';
 import { addTagIfNew, getPanoId } from './shared/location-utils.ts';
 import { IMAGE_TYPE } from './shared/types.ts';
@@ -12,10 +12,15 @@ import type { CustomCoordinatesFile, Location, PanoCapture, PanoMeta } from './s
  *
  *   1. pitch/zoomを0、countryCode/stateCodeをnullにし、panoIdをextra.panoIdへ集約する
  *   2. 同じpanoIdの地点を1件にまとめる(tagsは和集合でマージ)
- *   3. headingを撮影車両の真の進行方向に書き換える
+ *   3. パノラマが既に存在しない地点を削除する
+ *      (撮影の差し替え・削除。進行方向もpanoIdの固定もできず、座標から別の撮影へ流れるだけになる)
+ *   4. 非公式(サードパーティ)カバレッジの地点を削除する
+ *      (imageTypeがサードパーティと確定した地点だけ。判定できなかった地点は残す)
+ *   5. headingを撮影車両の真の進行方向に書き換える
  *      (Map Making Appは道路の接続(link)の先頭を向きに使うため、約半数の地点が真後ろを向く)
- *   4. 同じ座標に新しいサードパーティ撮影がある地点を検出し、トップレベルpanoIdに公式のIDを入れて固定する
+ *   6. 同じ座標に新しいサードパーティ撮影がある地点を検出し、トップレベルpanoIdに公式のIDを入れて固定する
  *      (panoIdがnullだと、座標から解決された最新の撮影 = サードパーティのカバレッジが表示されてしまう)
+ *      ただしパノラマが解決できなかった地点は、固定すると開けなくなるためnullのまま残す
  *
  * 出力先を省略すると入力ファイルを上書きし、直前の内容を<input>.bak(既にあれば.bak2, .bak3, ...)に残す。
  * 1地点1行の整形で書き出すため、エディタやgitの差分で地点単位の変更が追える。
@@ -26,6 +31,8 @@ const USAGE = `Usage: npx tsx normalize-map-json.ts <input.json> [output.json] [
   --dry-run             ファイルを書かず、何が変わるかだけ報告する
   --keep-pitch-zoom     pitch/zoom/countryCode/stateCodeをそのままにする
   --keep-duplicates     同じpanoIdの地点をまとめない
+  --keep-missing        パノラマが既に存在しない地点を削除しない
+  --keep-unofficial     非公式(サードパーティ)カバレッジの地点を削除しない
   --keep-heading        headingを進行方向に書き換えない
   --pin=<mode>          トップレベルpanoIdの扱い (既定: all)
                           all        … 全地点で公式パノラマのIDを固定する
@@ -42,6 +49,8 @@ interface Options {
   dryRun: boolean;
   normalizeFields: boolean;
   dedupe: boolean;
+  dropMissing: boolean;
+  dropUnofficial: boolean;
   fixHeading: boolean;
   pin: PinMode;
   reportPath: string | null;
@@ -73,6 +82,8 @@ function parseArgs(argv: string[]): Options {
     dryRun: flags.has('dry-run'),
     normalizeFields: !flags.has('keep-pitch-zoom'),
     dedupe: !flags.has('keep-duplicates'),
+    dropMissing: !flags.has('keep-missing'),
+    dropUnofficial: !flags.has('keep-unofficial'),
     fixHeading: !flags.has('keep-heading'),
     pin,
     reportPath: flags.get('report') || null,
@@ -155,6 +166,53 @@ function dedupe(locations: Location[]): { kept: Location[]; removed: number; mer
   return { kept, removed, merged };
 }
 
+/**
+ * パノラマが既に存在しない(撮影が差し替えられた・削除された)地点を取り除く。
+ *
+ * これらの地点は進行方向を直せず、panoIdを固定すると開けなくなるため固定もできない。
+ * 残しても座標から現在のカバレッジへ流れるだけで、制作時に選んだパノラマではなくなっている。
+ */
+function dropMissing(
+  locations: Location[],
+  missingPanoIds: Set<string>,
+): { kept: Location[]; removed: Location[] } {
+  const kept: Location[] = [];
+  const removed: Location[] = [];
+  for (const loc of locations) {
+    const panoId = getPanoId(loc);
+    if (panoId && missingPanoIds.has(panoId)) removed.push(loc);
+    else kept.push(loc);
+  }
+  return { kept, removed };
+}
+
+/**
+ * 非公式(サードパーティ)カバレッジの地点を取り除く。
+ *
+ * 削除は取り返しがつかないため、`imageType`がサードパーティと確定した地点だけを対象にする。
+ * 通信に失敗した地点や、どちらのID種別でも種別を確定できなかった地点(`imageType === null`)は、
+ * 非公式と断定できないので残し、件数だけ報告する。
+ */
+function dropUnofficial(
+  locations: Location[],
+  metas: Map<string, PanoMeta>,
+): { kept: Location[]; removed: Location[]; unverified: number } {
+  const kept: Location[] = [];
+  const removed: Location[] = [];
+  const unverified = new Set<string>();
+  for (const loc of locations) {
+    const panoId = getPanoId(loc);
+    const imageType = panoId ? metas.get(panoId)?.imageType : undefined;
+    if (imageType === IMAGE_TYPE.THIRD_PARTY) {
+      removed.push(loc);
+      continue;
+    }
+    if (imageType !== IMAGE_TYPE.OFFICIAL && panoId) unverified.add(panoId);
+    kept.push(loc);
+  }
+  return { kept, removed, unverified: unverified.size };
+}
+
 /** 「YYYY-M」形式の撮影日を比較可能な数値にする。 */
 function dateKey(date: string | null): number {
   if (!date) return 0;
@@ -172,9 +230,13 @@ function newerThirdPartyCaptures(meta: PanoMeta): PanoCapture[] {
   );
 }
 
-async function fetchMetas(panoIds: string[], concurrency: number): Promise<Map<string, PanoMeta>> {
+async function fetchMetas(
+  panoIds: string[],
+  concurrency: number,
+): Promise<{ metas: Map<string, PanoMeta>; missing: string[] }> {
   const metas = new Map<string, PanoMeta>();
   const failures: string[] = [];
+  const missing: string[] = [];
   let done = 0;
   await mapConcurrent(panoIds, concurrency, async (panoId) => {
     for (let attempt = 0; attempt < 4; attempt++) {
@@ -182,16 +244,26 @@ async function fetchMetas(panoIds: string[], concurrency: number): Promise<Map<s
         metas.set(panoId, await getPanoMeta(panoId));
         break;
       } catch (error) {
+        // パノラマ自体が存在しないなら、待って再試行しても結果は変わらない。
+        if (error instanceof PanoNotFoundError) {
+          missing.push(panoId);
+          break;
+        }
         if (attempt === 3) failures.push(panoId);
         else await new Promise((resolve) => setTimeout(resolve, 400 * (attempt + 1)));
       }
     }
     if (++done % 500 === 0) console.log(`  メタデータ取得 ${done}/${panoIds.length}`);
   });
+  if (missing.length > 0) {
+    console.log(
+      `  パノラマが存在しないpanoId: ${missing.length}件 (撮影の差し替え・削除。これらの地点は変更せず、panoIdも固定しません)`,
+    );
+  }
   if (failures.length > 0) {
     console.log(`  取得に失敗したpanoId: ${failures.length}件 (これらの地点は変更しません)`);
   }
-  return metas;
+  return { metas, missing };
 }
 
 function writeReport(
@@ -236,17 +308,39 @@ async function main(): Promise<void> {
     console.log(`panoId重複の削除: ${removed}件 (うちタグをマージした地点 ${merged}件)`);
   }
 
-  // headingの修正もサードパーティ判定もpanoIdごとのメタデータが要る。どちらも不要なら通信しない。
-  const needsMeta = options.fixHeading || options.pin !== 'none';
+  // headingの修正も消失判定も非公式判定もサードパーティ判定もpanoIdごとのメタデータが要る。どれも不要なら通信しない。
+  const needsMeta =
+    options.fixHeading || options.dropMissing || options.dropUnofficial || options.pin !== 'none';
   const metas = new Map<string, PanoMeta>();
+  const missingPanoIds = new Set<string>();
   if (needsMeta) {
     const panoIds = [...new Set(data.customCoordinates.map(getPanoId).filter((id) => !!id))];
     console.log(
       `photometaからメタデータを取得します (${panoIds.length}件, 同時${options.concurrency})`,
     );
-    for (const [panoId, meta] of await fetchMetas(panoIds as string[], options.concurrency)) {
-      metas.set(panoId, meta);
+    const fetched = await fetchMetas(panoIds as string[], options.concurrency);
+    for (const [panoId, meta] of fetched.metas) metas.set(panoId, meta);
+    for (const panoId of fetched.missing) missingPanoIds.add(panoId);
+  }
+
+  // 削除は、headingの書き換えやpanoIdの固定より先に行う(消す地点を処理しても無駄なため)。
+  if (options.dropMissing && missingPanoIds.size > 0) {
+    const { kept, removed } = dropMissing(data.customCoordinates, missingPanoIds);
+    data.customCoordinates = kept;
+    console.log(`パノラマが存在しない地点の削除: ${removed.length}件`);
+  }
+
+  if (options.dropUnofficial) {
+    const { kept, removed, unverified } = dropUnofficial(data.customCoordinates, metas);
+    data.customCoordinates = kept;
+    console.log(
+      `非公式カバレッジの削除: ${removed.length}件` +
+        (unverified > 0 ? ` (種別を確定できず残した地点 ${unverified}件)` : ''),
+    );
+    for (const loc of removed.slice(0, 10)) {
+      console.log(`  削除: ${loc.lat},${loc.lng} ${getPanoId(loc) ?? ''}`);
     }
+    if (removed.length > 10) console.log(`  ... 他 ${removed.length - 10}件`);
   }
 
   if (options.fixHeading) {
@@ -291,13 +385,26 @@ async function main(): Promise<void> {
         : overwritten;
     for (const loc of data.customCoordinates) loc.panoId = null;
     let pinned = 0;
+    const unresolved: string[] = [];
     for (const { location } of targets) {
       const panoId = location.extra?.panoId;
       if (!panoId) continue;
+      // 解決できなかったpanoIdを固定してはいけない。パノラマが既に存在しない場合、
+      // 固定するとその地点はStreet Viewで開けなくなる。nullのまま残して座標から
+      // 解決させる方が、(撮影が入れ替わる可能性はあっても)地点が死ぬより良い。
+      if (!metas.has(panoId)) {
+        unresolved.push(panoId);
+        continue;
+      }
       location.panoId = panoId;
       pinned++;
     }
-    console.log(`トップレベルpanoIdの固定: ${pinned}件 (--pin=${options.pin})`);
+    console.log(
+      `トップレベルpanoIdの固定: ${pinned}件 (--pin=${options.pin})` +
+        (unresolved.length > 0
+          ? ` / パノラマが解決できず固定しなかった地点: ${unresolved.length}件`
+          : ''),
+    );
   }
 
   if (options.reportPath && overwritten.length > 0) writeReport(options.reportPath, overwritten);
