@@ -3,7 +3,7 @@
  * パノラマの真のカメラ向き(photometa)を、Google Maps自身のWebサイトが使っているのと同じ内部エンドポイントから取得する。
  */
 
-import { Enum, toProtobufUrl, fetchGoogleJson } from './pb-url.ts';
+import { Enum, toProtobufUrl, fetchGoogleJson, postGoogleJsonProtobuf } from './pb-url.ts';
 import { isMainModule } from './shared/is-main-module.ts';
 import { IMAGE_TYPE } from './shared/types.ts';
 import type { PanoCapture, PanoMeta } from './shared/types.ts';
@@ -264,7 +264,42 @@ export async function getPanoMeta(
   return meta;
 }
 
+const SINGLE_IMAGE_SEARCH_URL =
+  'https://maps.googleapis.com/$rpc/google.internal.maps.mapsjs.v1.MapsJsInternalService/SingleImageSearch';
+
+/**
+ * 座標からパノラマを解決する。panoIdを指定せずにStreet View(やMap Making App)がその座標を開いたとき、
+ * 実際に表示されるのはこの問い合わせが返すパノラマ。
+ *
+ * 制作時のパノラマのメタデータからは辿れない点が重要で、新しい撮影が反対車線を走った別チェーンだと、
+ * タイムマシン候補(`otherCaptures`)にも近傍パノラマ一覧にも現れない。
+ * 「保存しているパノラマから見た最新の撮影」では表示されるものを当てられないため、座標から引き直す。
+ *
+ * レスポンスはpanoId検索と同じ形なので`parsePanoMessage`をそのまま使える。
+ * ただし方角などの数値はpanoId検索より丸められた桁で返る(例: 268.85422 と 268.8542175292969)。
+ * 見た目に影響しない差だが、同じ地点のheadingは常に同じ経路で取ること(再実行で差分が出ないように)。
+ */
+export async function findPanoByCoords(
+  lat: number,
+  lng: number,
+  radius = 50,
+  idType: number = IMAGE_TYPE.OFFICIAL,
+): Promise<PanoMeta | null> {
+  const message = [
+    ['apiv3', null, null, null, 'US'],
+    [[null, null, lat, lng], radius],
+    [null, ['en', 'US'], null, null, null, null, null, null, [2], null, [[[idType, true, 2]]]],
+    [[1, 2, 3, 4, 6, 8, 12], null, null, null, [], []],
+  ];
+  const data = (await postGoogleJsonProtobuf(SINGLE_IMAGE_SEARCH_URL, message)) as any;
+  const msg = data?.[1];
+  // 半径内にカバレッジが無い場合はパノラマの中身が返らない。
+  if (!msg?.[1]?.[1] || msg?.[5] == null) return null;
+  return parsePanoMessage(msg);
+}
+
 if (isMainModule(import.meta.url)) {
-  const [, , panoId] = process.argv;
-  console.log(await getPanoMeta(panoId));
+  const [, , first, second] = process.argv;
+  if (second === undefined) console.log(await getPanoMeta(first));
+  else console.log(await findPanoByCoords(Number(first), Number(second)));
 }
