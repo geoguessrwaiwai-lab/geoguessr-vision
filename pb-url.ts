@@ -76,3 +76,24 @@ export async function fetchGoogleJson(url: string): Promise<unknown> {
   if (text.startsWith(")]}'")) text = text.slice(4);
   return JSON.parse(text);
 }
+
+/**
+ * 座標検索のエンドポイントだけは、URLへ詰める疑似protobuf(`toProtobufUrl`)ではなく、
+ * ネストしたJSON配列をPOSTする形式を取る(`content-type: application/json+protobuf`)。
+ * GETに`pb=`で同じ問い合わせを組んでも400になるため、こちらを使う。
+ */
+export async function postGoogleJsonProtobuf(url: string, message: unknown): Promise<unknown> {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json+protobuf',
+      Referer: 'https://www.google.com/',
+      'User-Agent': UA,
+    },
+    body: JSON.stringify(message),
+  });
+  if (!res.ok) throw new Error(`request failed: ${res.status} ${url}`);
+  let text = await res.text();
+  if (text.startsWith(")]}'")) text = text.slice(4);
+  return JSON.parse(text);
+}

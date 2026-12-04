@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { getPanoMeta, PanoNotFoundError } from './pano-meta.ts';
+import { findPanoByCoords, getPanoMeta, PanoNotFoundError } from './pano-meta.ts';
 import { mapConcurrent } from './concurrency.ts';
 import { addTagIfNew, getPanoId } from './shared/location-utils.ts';
 import { IMAGE_TYPE } from './shared/types.ts';
@@ -18,7 +18,7 @@ import type { CustomCoordinatesFile, Location, PanoCapture, PanoMeta } from './s
  *      (imageTypeがサードパーティと確定した地点だけ。判定できなかった地点は残す)
  *   5. headingを撮影車両の真の進行方向に書き換える
  *      (Map Making Appは道路の接続(link)の先頭を向きに使うため、約半数の地点が真後ろを向く)
- *      基準は「実際に表示される撮影」で、panoIdを固定しない地点では最新の撮影を見る
+ *      基準は「実際に表示される撮影」で、panoIdを固定しない地点は座標から解決し直す
  *      (新しい撮影が逆方向に走っていることがあり、制作時の撮影を基準にすると真後ろを向く)
  *   6. 同じ座標に新しいサードパーティ撮影がある地点を検出し、トップレベルpanoIdに公式のIDを入れて固定する
  *      (panoIdがnullだと、座標から解決された最新の撮影 = サードパーティのカバレッジが表示されてしまう)
@@ -41,7 +41,7 @@ const USAGE = `Usage: npx tsx normalize-map-json.ts <input.json> [output.json] [
                           unofficial … 新しいサードパーティ撮影に上書きされる地点だけ固定する
                           none       … 全地点でnullにする(座標から解決させる)
   --report=<path.csv>   サードパーティ撮影に上書きされる地点の一覧をCSVで書き出す
-  --concurrency=<n>     photometaの同時取得数 (既定: 8)`;
+  --concurrency=<n>     メタデータ取得・座標解決の同時実行数 (既定: 8)`;
 
 type PinMode = 'all' | 'unofficial' | 'none';
 
@@ -223,23 +223,6 @@ function dateKey(date: string | null): number {
 }
 
 /**
- * panoIdを固定しない地点を座標から開いたときに、Street Viewが解決する「最新の撮影」のpanoId。
- * 撮影日が同じなら制作時のパノラマを優先する。
- */
-function newestCapturePanoId(panoId: string, meta: PanoMeta): string {
-  let newestId = panoId;
-  let newestKey = dateKey(meta.date);
-  for (const capture of meta.otherCaptures) {
-    const key = dateKey(capture.date);
-    if (key > newestKey) {
-      newestKey = key;
-      newestId = capture.panoId;
-    }
-  }
-  return newestId;
-}
-
-/**
  * この地点を座標から開いたときに、保存されている公式パノラマではなくサードパーティの撮影が表示されるかどうか。
  * Street Viewは座標に対して「最新の撮影」を返すため、より新しいサードパーティ撮影が1件でもあれば上書きされる。
  */
@@ -399,31 +382,42 @@ async function main(): Promise<void> {
 
   if (options.fixHeading) {
     // 基準にするのは「その地点を開いたときに実際に表示されるパノラマ」。
-    // panoIdを固定しない地点では座標から最新の撮影が解決されるため、制作時とは別のパノラマが
-    // 表示される。新しい撮影が逆方向に走っていることもあり、その場合に制作時の撮影の進行方向を
-    // 書き込むと、ちょうど真後ろを向いた地点になってしまう。
-    const displayed = new Map<Location, string>();
+    // panoIdを固定する地点はそのパノラマだが、固定しない地点では座標から別の撮影が解決される。
+    // その撮影が逆方向に走っていた場合、制作時の撮影の進行方向を書き込むと真後ろを向いてしまう。
+    // 表示される撮影は保存しているパノラマのメタデータからは辿れないため(反対車線の新しい撮影は
+    // タイムマシン候補にも近傍一覧にも現れない)、固定しない地点は座標から引き直す。
+    const displayedMeta = new Map<Location, PanoMeta>();
+    const unpinned = data.customCoordinates.filter((loc) => !pinnedLocations.has(loc));
     for (const loc of data.customCoordinates) {
-      const panoId = getPanoId(loc);
-      const meta = panoId ? metas.get(panoId) : undefined;
-      if (!panoId || !meta) continue;
-      displayed.set(loc, pinnedLocations.has(loc) ? panoId : newestCapturePanoId(panoId, meta));
+      const meta = metas.get(getPanoId(loc) ?? '');
+      if (pinnedLocations.has(loc) && meta) displayedMeta.set(loc, meta);
     }
-    // 制作時と別のパノラマが表示される地点は、そのパノラマ自身のメタデータを取り直す。
-    // 近傍情報のheadingでも0.4°程度で一致するが、ファイル内でheadingの出どころを揃える。
-    const toFetch = [...new Set(displayed.values())].filter((id) => !metas.has(id));
-    if (toFetch.length > 0) {
-      console.log(`表示される撮影が制作時と異なる地点: ${toFetch.length}件 (方角を取り直します)`);
-      const added = await fetchMetas(toFetch, options.concurrency);
-      for (const [panoId, meta] of added.metas) metas.set(panoId, meta);
+    if (unpinned.length > 0) {
+      console.log(
+        `表示される撮影を座標から解決します (${unpinned.length}件, 同時${options.concurrency})`,
+      );
+      let done = 0;
+      let failed = 0;
+      await mapConcurrent(unpinned, options.concurrency, async (loc) => {
+        try {
+          const found = await findPanoByCoords(loc.lat as number, loc.lng as number);
+          if (found) displayedMeta.set(loc, found);
+          else failed++;
+        } catch {
+          failed++;
+        }
+        if (++done % 500 === 0) console.log(`  座標から解決 ${done}/${unpinned.length}`);
+      });
+      if (failed > 0) {
+        console.log(`  解決できなかった地点: ${failed}件 (これらのheadingは変更しません)`);
+      }
     }
     let changed = 0;
     let reversed = 0;
-    let fromNewer = 0;
+    let fromOther = 0;
     for (const loc of data.customCoordinates) {
-      const target = displayed.get(loc);
-      const meta = target ? metas.get(target) : undefined;
-      if (!target || !meta) continue;
+      const meta = displayedMeta.get(loc);
+      if (!meta) continue;
       // `((h % 360) + 360) % 360`と書くと、0-360に収まっている値にも丸め誤差が入り、
       // 向きが同じなのに最下位ビットだけ違う値がファイル中に大量に生まれてしまう。
       let heading = meta.headingDeg % 360;
@@ -432,12 +426,12 @@ async function main(): Promise<void> {
       const diff = Math.abs(((heading - (loc.heading as number) + 540) % 360) - 180);
       if (diff > 1e-6) changed++;
       if (diff > 90) reversed++;
-      if (target !== getPanoId(loc)) fromNewer++;
+      if (meta.id !== getPanoId(loc)) fromOther++;
       loc.heading = heading;
     }
     console.log(
       `headingの書き換え: ${changed}件 (うち真後ろを向いていた地点 ${reversed}件)` +
-        (fromNewer > 0 ? ` / 新しい撮影を基準にした地点 ${fromNewer}件` : ''),
+        (fromOther > 0 ? ` / 保存しているパノラマとは別の撮影を基準にした地点 ${fromOther}件` : ''),
     );
   }
 
