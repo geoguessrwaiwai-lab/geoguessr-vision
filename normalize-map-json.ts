@@ -18,6 +18,8 @@ import type { CustomCoordinatesFile, Location, PanoCapture, PanoMeta } from './s
  *      (imageTypeがサードパーティと確定した地点だけ。判定できなかった地点は残す)
  *   5. headingを撮影車両の真の進行方向に書き換える
  *      (Map Making Appは道路の接続(link)の先頭を向きに使うため、約半数の地点が真後ろを向く)
+ *      基準は「実際に表示される撮影」で、panoIdを固定しない地点では最新の撮影を見る
+ *      (新しい撮影が逆方向に走っていることがあり、制作時の撮影を基準にすると真後ろを向く)
  *   6. 同じ座標に新しいサードパーティ撮影がある地点を検出し、トップレベルpanoIdに公式のIDを入れて固定する
  *      (panoIdがnullだと、座標から解決された最新の撮影 = サードパーティのカバレッジが表示されてしまう)
  *      ただしパノラマが解決できなかった地点は、固定すると開けなくなるためnullのまま残す
@@ -221,6 +223,23 @@ function dateKey(date: string | null): number {
 }
 
 /**
+ * panoIdを固定しない地点を座標から開いたときに、Street Viewが解決する「最新の撮影」のpanoId。
+ * 撮影日が同じなら制作時のパノラマを優先する。
+ */
+function newestCapturePanoId(panoId: string, meta: PanoMeta): string {
+  let newestId = panoId;
+  let newestKey = dateKey(meta.date);
+  for (const capture of meta.otherCaptures) {
+    const key = dateKey(capture.date);
+    if (key > newestKey) {
+      newestKey = key;
+      newestId = capture.panoId;
+    }
+  }
+  return newestId;
+}
+
+/**
  * この地点を座標から開いたときに、保存されている公式パノラマではなくサードパーティの撮影が表示されるかどうか。
  * Street Viewは座標に対して「最新の撮影」を返すため、より新しいサードパーティ撮影が1件でもあれば上書きされる。
  */
@@ -343,25 +362,6 @@ async function main(): Promise<void> {
     if (removed.length > 10) console.log(`  ... 他 ${removed.length - 10}件`);
   }
 
-  if (options.fixHeading) {
-    let changed = 0;
-    let reversed = 0;
-    for (const loc of data.customCoordinates) {
-      const meta = metas.get(getPanoId(loc) ?? '');
-      if (!meta) continue;
-      // `((h % 360) + 360) % 360`と書くと、0-360に収まっている値にも丸め誤差が入り、
-      // 向きが同じなのに最下位ビットだけ違う値がファイル中に大量に生まれてしまう。
-      let heading = meta.headingDeg % 360;
-      if (heading < 0) heading += 360;
-      // エクスポート時に丸められた桁が戻るだけの地点(向きは同じ)は、書き換えた扱いにしない。
-      const diff = Math.abs(((heading - (loc.heading as number) + 540) % 360) - 180);
-      if (diff > 1e-6) changed++;
-      if (diff > 90) reversed++;
-      loc.heading = heading;
-    }
-    console.log(`headingの書き換え: ${changed}件 (うち真後ろを向いていた地点 ${reversed}件)`);
-  }
-
   // 保存されている公式パノラマより新しいサードパーティ撮影がある地点。panoIdを固定しないとこちらが表示される。
   const overwritten: { index: number; location: Location; meta: PanoMeta; newer: PanoCapture[] }[] =
     [];
@@ -375,34 +375,86 @@ async function main(): Promise<void> {
     console.log(`座標から開くとサードパーティ撮影になる地点: ${overwritten.length}件`);
   }
 
-  if (options.pin === 'none') {
-    for (const loc of data.customCoordinates) loc.panoId = null;
-    console.log('トップレベルpanoId: 全件null');
-  } else {
+  // どの地点のpanoIdを固定するかは、headingの修正より先に決める必要がある。
+  // 固定しない地点では座標から「最新の撮影」が解決されるため、headingの基準にすべき
+  // パノラマが制作時のものと変わる。
+  const pinnedLocations = new Set<Location>();
+  const unresolvedPins: string[] = [];
+  if (options.pin !== 'none') {
     const targets =
-      options.pin === 'all'
-        ? data.customCoordinates.map((location, index) => ({ index, location }))
-        : overwritten;
-    for (const loc of data.customCoordinates) loc.panoId = null;
-    let pinned = 0;
-    const unresolved: string[] = [];
-    for (const { location } of targets) {
+      options.pin === 'all' ? data.customCoordinates : overwritten.map((o) => o.location);
+    for (const location of targets) {
       const panoId = location.extra?.panoId;
       if (!panoId) continue;
       // 解決できなかったpanoIdを固定してはいけない。パノラマが既に存在しない場合、
       // 固定するとその地点はStreet Viewで開けなくなる。nullのまま残して座標から
       // 解決させる方が、(撮影が入れ替わる可能性はあっても)地点が死ぬより良い。
       if (!metas.has(panoId)) {
-        unresolved.push(panoId);
+        unresolvedPins.push(panoId);
         continue;
       }
-      location.panoId = panoId;
+      pinnedLocations.add(location);
+    }
+  }
+
+  if (options.fixHeading) {
+    // 基準にするのは「その地点を開いたときに実際に表示されるパノラマ」。
+    // panoIdを固定しない地点では座標から最新の撮影が解決されるため、制作時とは別のパノラマが
+    // 表示される。新しい撮影が逆方向に走っていることもあり、その場合に制作時の撮影の進行方向を
+    // 書き込むと、ちょうど真後ろを向いた地点になってしまう。
+    const displayed = new Map<Location, string>();
+    for (const loc of data.customCoordinates) {
+      const panoId = getPanoId(loc);
+      const meta = panoId ? metas.get(panoId) : undefined;
+      if (!panoId || !meta) continue;
+      displayed.set(loc, pinnedLocations.has(loc) ? panoId : newestCapturePanoId(panoId, meta));
+    }
+    // 制作時と別のパノラマが表示される地点は、そのパノラマ自身のメタデータを取り直す。
+    // 近傍情報のheadingでも0.4°程度で一致するが、ファイル内でheadingの出どころを揃える。
+    const toFetch = [...new Set(displayed.values())].filter((id) => !metas.has(id));
+    if (toFetch.length > 0) {
+      console.log(`表示される撮影が制作時と異なる地点: ${toFetch.length}件 (方角を取り直します)`);
+      const added = await fetchMetas(toFetch, options.concurrency);
+      for (const [panoId, meta] of added.metas) metas.set(panoId, meta);
+    }
+    let changed = 0;
+    let reversed = 0;
+    let fromNewer = 0;
+    for (const loc of data.customCoordinates) {
+      const target = displayed.get(loc);
+      const meta = target ? metas.get(target) : undefined;
+      if (!target || !meta) continue;
+      // `((h % 360) + 360) % 360`と書くと、0-360に収まっている値にも丸め誤差が入り、
+      // 向きが同じなのに最下位ビットだけ違う値がファイル中に大量に生まれてしまう。
+      let heading = meta.headingDeg % 360;
+      if (heading < 0) heading += 360;
+      // エクスポート時に丸められた桁が戻るだけの地点(向きは同じ)は、書き換えた扱いにしない。
+      const diff = Math.abs(((heading - (loc.heading as number) + 540) % 360) - 180);
+      if (diff > 1e-6) changed++;
+      if (diff > 90) reversed++;
+      if (target !== getPanoId(loc)) fromNewer++;
+      loc.heading = heading;
+    }
+    console.log(
+      `headingの書き換え: ${changed}件 (うち真後ろを向いていた地点 ${reversed}件)` +
+        (fromNewer > 0 ? ` / 新しい撮影を基準にした地点 ${fromNewer}件` : ''),
+    );
+  }
+
+  for (const loc of data.customCoordinates) loc.panoId = null;
+  if (options.pin === 'none') {
+    console.log('トップレベルpanoId: 全件null');
+  } else {
+    let pinned = 0;
+    for (const loc of data.customCoordinates) {
+      if (!pinnedLocations.has(loc)) continue;
+      loc.panoId = loc.extra?.panoId ?? null;
       pinned++;
     }
     console.log(
       `トップレベルpanoIdの固定: ${pinned}件 (--pin=${options.pin})` +
-        (unresolved.length > 0
-          ? ` / パノラマが解決できず固定しなかった地点: ${unresolved.length}件`
+        (unresolvedPins.length > 0
+          ? ` / パノラマが解決できず固定しなかった地点: ${unresolvedPins.length}件`
           : ''),
     );
   }
